@@ -8,10 +8,10 @@ alembic
 pydantic
 pydantic-settings
 python-multipart
-pypdf
-python-docx
 pgvector
 bcrypt
 PyJWT
 jinja2
 fonttools
+pymupdf4llm
+firecrawl-anydoc

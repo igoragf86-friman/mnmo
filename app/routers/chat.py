@@ -12,7 +12,7 @@ from app.auth import CurrentUserRequired
 from app.database import AsyncSessionLocal, get_db
 from app.models import Conversation, Message
 from app.qwen import QwenError, qwen_client
-from app.rag import search_chunks
+from app.rag import search_chunks, rerank_chunks
 from app.schemas import ChatIn, ChatOut
 from app.state import active_generations
 from app.config import settings
@@ -145,7 +145,11 @@ async def chat_stream(payload: ChatIn, user: CurrentUserRequired, db: Annotated[
     if not is_active:
         history = await _load_history(db, conv_id)
         await _save_user_message(db, conv, payload.message)
-        hits = await search_chunks(db, payload.agent_id, payload.message)
+        
+        hits = await search_chunks(db, payload.agent_id, payload.message, top_k=settings.rag_retrieval_k)
+        
+        hits = await rerank_chunks(query=payload.message, chunks=hits, top_n=settings.rag_top_k)
+        
         context = _build_context(hits)
         
         new_state = {"text": "", "active": True, "subscribers": []}
@@ -155,7 +159,7 @@ async def chat_stream(payload: ChatIn, user: CurrentUserRequired, db: Annotated[
 
     q = asyncio.Queue()
     state["subscribers"].append(q)
-
+    
     async def gen():
         try:
             if state["text"]:
@@ -182,11 +186,19 @@ async def chat(payload: ChatIn, user: CurrentUserRequired, db: Annotated[AsyncSe
     history = await _load_history(db, conv.id)
     await _save_user_message(db, conv, payload.message)
 
-    hits = await search_chunks(db, payload.agent_id, payload.message)
+    hits = await search_chunks(db, payload.agent_id, payload.message, top_k=settings.rag_retrieval_k)
+    
+    hits = await rerank_chunks(query=payload.message, chunks=hits, top_n=settings.rag_top_k)
+    
     context = _build_context(hits)
 
     try:
-        answer = await qwen_client.chat(message=payload.message, system_prompt=payload.system_prompt, context=context, history=history)
+        answer = await qwen_client.chat(
+            message=payload.message, 
+            system_prompt=payload.system_prompt, 
+            context=context, 
+            history=history
+        )
     except QwenError as exc:
         raise HTTPException(502, str(exc)) from exc
 

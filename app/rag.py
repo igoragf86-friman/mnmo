@@ -20,40 +20,23 @@ def extract_text(path: Path, ext: str) -> str:
     ext = ext.lower()
     
     if ext == "pdf":
-        from pypdf import PdfReader
-        reader = PdfReader(str(path))
-        parts = []
-        for page in reader.pages:
-            try: parts.append(page.extract_text() or "")
-            except Exception: pass
-        return "\n\n".join(p for p in parts if p.strip())
-
-    if ext == "docx":
-        import docx
-        doc = docx.Document(str(path))
-        parts = [p.text for p in doc.paragraphs if p.text.strip()]
-        for table in doc.tables:
-            for row in table.rows:
-                cells = [c.text.strip() for c in row.cells]
-                if any(cells): parts.append(" | ".join(cells))
-        return "\n\n".join(parts)
-
-    if ext == "doc":
-        import subprocess
+        import pymupdf4llm
         try:
-            result = subprocess.run(
-                ["antiword", str(path)], 
-                capture_output=True, text=True, check=True
-            )
-            return result.stdout
-        except FileNotFoundError:
-            raise ValueError("Утилита 'antiword' не установлена. Невозможно прочитать .doc файл.")
-        except subprocess.CalledProcessError:
-            raise ValueError("Не удалось прочитать .doc файл. Возможно, он поврежден.")
+            markdown_text = pymupdf4llm.to_markdown(str(path))
+            return markdown_text
+        except Exception as e:
+            raise ValueError(f"Ошибка чтения PDF через pymupdf4llm: {e}")
+
+    if ext in ("doc", "docx"):
+        import anydoc
+        try:
+            markdown_text = anydoc.to_markdown(str(path))
+            return markdown_text
+        except Exception as e:
+            raise ValueError(f"Ошибка чтения {ext.upper()}: {e}")
 
     if ext in ("txt", "md", "csv"):
         return path.read_text(encoding="utf-8", errors="ignore")
-
 
     raise ValueError(f"Неподдерживаемый формат: .{ext}")
 
@@ -66,47 +49,64 @@ async def semantic_chunk_text(text: str) -> list[str]:
         return []
 
     import re
-    paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
-    sentences = []
-    for p in paragraphs:
-        sents = re.split(r'(?<=[.!?])\s+', p)
-        sentences.extend([s.strip() for s in sents if s.strip()])
+    
+    sections = re.split(r'\n(?=#{1,3} )', text)
+    
+    all_chunks = []
 
-    blocks = []
-    current = ""
-    for s in sentences:
-        if len(current) + len(s) < 200:
-            current = (current + " " + s).strip()
-        else:
-            if current: blocks.append(current)
-            current = s
-    if current: blocks.append(current)
+    for section in sections:
+        section = section.strip()
+        if not section:
+            continue
 
-    if len(blocks) <= 1:
-        return blocks
+        if len(section) < settings.chunk_max_size:
+            all_chunks.append(section)
+            continue
 
-    embeddings = await embedding_client.embed_passages(blocks)
+        paragraphs = [p.strip() for p in section.split("\n\n") if p.strip()]
+        sentences = []
+        for p in paragraphs:
+            sents = re.split(r'(?<=[.!?])\s+', p)
+            sentences.extend([s.strip() for s in sents if s.strip()])
 
-    chunks = []
-    current_chunk = [blocks[0]]
-    current_len = len(blocks[0])
+        blocks = []
+        current = ""
+        for s in sentences:
+            if len(current) + len(s) < 250:
+                current = (current + " " + s).strip()
+            else:
+                if current: blocks.append(current)
+                current = s
+        if current: blocks.append(current)
 
-    for i in range(1, len(blocks)):
-        sim = _cosine_similarity(embeddings[i-1], embeddings[i])
-        dist = 1.0 - sim
-        
-        if dist > settings.chunk_semantic_threshold or current_len + len(blocks[i]) > settings.chunk_max_size:
-            chunks.append(" ".join(current_chunk))
-            current_chunk = [blocks[i]]
-            current_len = len(blocks[i])
-        else:
-            current_chunk.append(blocks[i])
-            current_len += len(blocks[i])
+        if not blocks:
+            continue
 
-    if current_chunk:
-        chunks.append(" ".join(current_chunk))
+        if len(blocks) <= 1:
+            all_chunks.append(section)
+            continue
 
-    return chunks
+        embeddings = await embedding_client.embed_passages(blocks)
+
+        current_chunk = [blocks[0]]
+        current_len = len(blocks[0])
+
+        for i in range(1, len(blocks)):
+            sim = _cosine_similarity(embeddings[i-1], embeddings[i])
+            dist = 1.0 - sim
+            
+            if dist > settings.chunk_semantic_threshold or current_len + len(blocks[i]) > settings.chunk_max_size:
+                all_chunks.append(" ".join(current_chunk))
+                current_chunk = [blocks[i]]
+                current_len = len(blocks[i])
+            else:
+                current_chunk.append(blocks[i])
+                current_len += len(blocks[i])
+
+        if current_chunk:
+            all_chunks.append(" ".join(current_chunk))
+
+    return all_chunks
 
 
 
@@ -189,7 +189,7 @@ async def search_chunks(
     max_distance: float | None = None,
 ) -> list[tuple[DocumentChunk, float]]:
     """Возвращает (chunk, distance), отфильтрованные по порогу."""
-    top_k = top_k or settings.rag_top_k
+    top_k = top_k or settings.rag_retrieval_k  
     max_distance = (
         max_distance if max_distance is not None
         else settings.rag_max_distance
@@ -263,3 +263,35 @@ async def index_document(db: AsyncSession, doc: Document, path: Path, ext: str) 
         await db.commit()
     finally:
         await publish_document_event(doc.id, doc.status, doc.uploaded_by)
+ 
+async def rerank_chunks(
+    query: str, 
+    chunks: list[tuple[DocumentChunk, float]], 
+    top_n: int = 3
+) -> list[tuple[DocumentChunk, float]]:
+    if not chunks:
+        return []
+
+    documents = [chunk.content for chunk, _ in chunks]
+    
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(
+                f"{settings.reranker_base_url}/rerank",
+                json={"query": query, "texts": documents}
+            )
+            resp.raise_for_status()
+            rerank_data = resp.json()
+    except Exception as e:
+        logger.error(f"Реранкер недоступен: {e}. Возвращаем топ по веркторам.")
+        return chunks[:top_n] 
+
+    sorted_results = sorted(rerank_data, key=lambda x: x["score"], reverse=True)
+    
+    final_chunks = []
+    for item in sorted_results[:top_n]:
+        original_chunk = chunks[item["index"]]
+        final_chunks.append(original_chunk)
+        
+    return final_chunks
+        
