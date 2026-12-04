@@ -152,9 +152,12 @@ async def stream_document_status(user: CurrentUserRequired):
     async def gen():
         try:
             while True:
-                event = await q.get()
-                if event["user_id"] == user.id or user.role == "admin":
-                    yield f"data: {json.dumps(event)}\n\n"
+                try:
+                    event = await asyncio.wait_for(q.get(), timeout=15.0)
+                    if event["user_id"] == user.id or user.role == "admin":
+                        yield f"data: {json.dumps(event)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ":\n\n" 
         finally:
             if q in document_subscribers:
                 document_subscribers.remove(q)

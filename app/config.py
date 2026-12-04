@@ -33,11 +33,11 @@ class Settings(BaseSettings):
     embedding_model: str = "intfloat/multilingual-e5-base"
     embedding_dimension: int = 76
     reranker_base_url: str = "http://tei-reranker:80"
-    rag_retrieval_k: int = Field(default=15, gt=0, le=50)
+    rag_retrieval_k: int = Field(default=16, gt=0, le=50)
     rag_top_k: int = Field(default=4, gt=0, le=20)
     rag_max_distance: float = Field(default=0.55, ge=0, le=2)
-    chunk_max_size: int = Field(default=1200, gt=100)
-    chunk_semantic_threshold: float = Field(default=0.20, ge=0, le=2) 
+    chunk_max_size: int = Field(default=800, gt=100)
+    chunk_semantic_threshold: float = Field(default=0.35, ge=0, le=2) 
 @lru_cache
 def get_settings() -> Settings:
     return Settings()

@@ -60,18 +60,19 @@ class QwenClient:
 
 
     def _build_messages(
-        self, message: str, system_prompt: str | None, context: str | None, history: list[dict] | None = None
+        self, message: str, system_prompt: str | None, context: str | None, 
+        history: list[dict] | None = None, summary: str | None = None
     ) -> list[dict]:
         final_system = (system_prompt or "").strip()
+        
 
+        if summary:
+            final_system += f"\n\n[Резюме предыдущего диалога: {summary}]"
         if context and context.strip():
             rag_instructions = (
-                "Ты — эксперт по анализу документов. Ниже приведены фрагменты из документов "
-                "в формате Markdown.\n\n"
-                "Правила:\n"
-                "1. Используй ТОЛЬКО информацию из фрагментов.\n"
-                "2. Если в тексте есть таблицы или списки, используй их при ответе.\n"
-                "3. Если ответа нет — так и скажи.\n\n"
+                "Ты — экспертный ИИ-ассистент. Отвечай максимально подробно только о том что написанно в фрагментах, если там нет информации то так и напиши.\n"
+                "Если вопрос касается настройки, распиши пошаговый алгоритм действий, объясни, для чего нужна каждая команда.\n"
+                "Используй Markdown для оформления команд (блоки кода ```).\n\n"
                 "Фрагменты документов:\n\n"
             )
             final_system = (
@@ -113,8 +114,9 @@ class QwenClient:
         system_prompt: str | None = None,
         context: str | None = None,
         history: list[dict] | None = None,
+        summary: str | None = None,
     ) -> str:
-        messages = self._build_messages(message, system_prompt, context, history)
+        messages = self._build_messages(message, system_prompt, context, history, summary)
         payload = self._payload(messages, stream=False)
 
         try:
@@ -152,15 +154,67 @@ class QwenClient:
             raise QwenError(
                 "Не удалось разобрать ответ llama.cpp."
             ) from exc
+    async def summarize_history(self, text_to_summarize: str) -> str:
+        prompt = (
+            "Ниже приведен фрагмент диалога пользователя и ассистента.\n"
+            "Твоя задача — написать подробное резюме этого диалога.\n"
+            "ОБЯЗАТЕЛЬНО сохрани: имена, цифры, названия документов, "
+            "технические детали и суть вопросов пользователя. "
+            "Резюме будет использоваться, чтобы продолжить диалог, поэтому не упускай важные факты.\n\n"
+            f"Диалог:\n{text_to_summarize}"
+        )
+        messages = [{"role": "user", "content": prompt}]
+        payload = self._payload(messages, stream=False)
+        
+        client = await self._get_client()
+        response = await client.post(f"{self.base_url}/v1/chat/completions", json=payload)
+        response.raise_for_status()
+        data = response.json()
+        return data["choices"][0]["message"]["content"].strip()
+    
+    async def rewrite_query(self, message: str, history: list[dict] | None = None) -> str:
+        recent_history = history[-2:] if history else []
+        history_text = "\n".join([f"{m['role']}: {m['content']}" for m in recent_history])
 
+        prompt = (
+            "You are a search query translator. Translate the user's question into ENGLISH "
+            "and make it a standalone search query. Keep technical terms exact.\n"
+            "DO NOT answer the question. Reply ONLY with the translation.\n\n"
+            f"History:\n{history_text}\n\n"
+            f"User question: {message}\n\n"
+            "English search query: /no_think" 
+        )
+        messages = [{"role": "user", "content": prompt}]
+        
+        payload = {"messages": messages, "max_tokens": 100, "temperature": 0.0, "cache_prompt": False}
+        
+        try:
+            client = await self._get_client()
+            resp = await client.post(f"{self.base_url}/v1/chat/completions", json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            
+            rewritten = data["choices"][0]["message"]["content"].strip()
+            rewritten = rewritten.replace('"', '').replace("'", "")
+            
+            if not rewritten:
+                logger.warning("rewrite_query вернул пустоту. Используем оригинал.")
+                return message
+                
+            logger.info(f"Переформулировка: '{message}' -> '{rewritten}'")
+            return rewritten
+        except Exception as e:
+            logger.error(f"Ошибка rewrite_query: {e}")
+            return message
     async def chat_stream(
         self,
         message: str,
         system_prompt: str | None = None,
         context: str | None = None,
         history: list[dict] | None = None,
+        summary: str | None = None, 
     ) -> AsyncIterator[dict]:
-        messages = self._build_messages(message, system_prompt, context, history)
+        messages = self._build_messages(message, system_prompt, context, history, summary)
         payload = self._payload(messages, stream=True)
 
         try:

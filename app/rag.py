@@ -5,7 +5,9 @@ from pathlib import Path
 import asyncio
 import httpx
 import math
-from sqlalchemy import select
+import html
+from collections import Counter
+from sqlalchemy import select, or_, text, and_ 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.state import publish_document_event
@@ -22,10 +24,17 @@ def extract_text(path: Path, ext: str) -> str:
     if ext == "pdf":
         import pymupdf4llm
         try:
-            markdown_text = pymupdf4llm.to_markdown(str(path))
-            return markdown_text
+            pages_data = pymupdf4llm.to_markdown(str(path), page_chunks=True)
+            
+            full_text = []
+            for page in pages_data:
+                text = page.get("text", "").strip()
+                if text:
+                    full_text.append(text)
+            
+            return "\n\n=== [СТРАНИЦА] ===\n\n".join(full_text)
         except Exception as e:
-            raise ValueError(f"Ошибка чтения PDF через pymupdf4llm: {e}")
+            raise ValueError(f"Ошибка чтения PDF: {e}")
 
     if ext in ("doc", "docx"):
         import anydoc
@@ -35,10 +44,40 @@ def extract_text(path: Path, ext: str) -> str:
         except Exception as e:
             raise ValueError(f"Ошибка чтения {ext.upper()}: {e}")
 
+
+
     if ext in ("txt", "md", "csv"):
         return path.read_text(encoding="utf-8", errors="ignore")
 
     raise ValueError(f"Неподдерживаемый формат: .{ext}")
+
+
+
+def clean_text(text: str) -> str:
+    if not text:
+        return ""
+
+    text = re.sub(r'<[^>]+>', '', text)
+    text = html.unescape(text)
+    text = re.sub(r'<[^>]+>', '', text)
+    lines = text.split('\n')
+    cleaned_lines = []
+    for line in lines:
+        if re.search(r'\.{5,}', line):
+            continue
+        if re.search(r'\|\s*\d+\s*\|', line) and len(line) > 100:
+            continue
+        cleaned_lines.append(line)
+    
+    text = '\n'.join(cleaned_lines)
+    text = re.sub(r'^#{1,6}\s*', '', text, flags=re.MULTILINE)
+
+    text = text.replace('**', '').replace('__', '')
+
+    text = re.sub(r'[ \t]+', ' ', text)
+    text = re.sub(r'\n{3,}', '\n\n', text)
+    
+    return text.strip()
 
 def _cosine_similarity(v1: list[float], v2: list[float]) -> float:
     return sum(a * b for a, b in zip(v1, v2))
@@ -94,18 +133,17 @@ async def semantic_chunk_text(text: str) -> list[str]:
         for i in range(1, len(blocks)):
             sim = _cosine_similarity(embeddings[i-1], embeddings[i])
             dist = 1.0 - sim
-            
+
             if dist > settings.chunk_semantic_threshold or current_len + len(blocks[i]) > settings.chunk_max_size:
-                all_chunks.append(" ".join(current_chunk))
+                chunk_text = " ".join(current_chunk)
+                all_chunks.append(chunk_text)
+
                 current_chunk = [blocks[i]]
                 current_len = len(blocks[i])
-            else:
-                current_chunk.append(blocks[i])
-                current_len += len(blocks[i])
 
         if current_chunk:
             all_chunks.append(" ".join(current_chunk))
-
+    logger.info(f"Нарезано чанков: {len(all_chunks)}. Размеры: {[len(c) for c in all_chunks]}")
     return all_chunks
 
 
@@ -181,25 +219,14 @@ class EmbeddingClient:
 embedding_client = EmbeddingClient()
 
 
-async def search_chunks(
-    db: AsyncSession,
-    agent_id: int,
-    query: str,
-    top_k: int | None = None,
-    max_distance: float | None = None,
-) -> list[tuple[DocumentChunk, float]]:
-    """Возвращает (chunk, distance), отфильтрованные по порогу."""
-    top_k = top_k or settings.rag_retrieval_k  
-    max_distance = (
-        max_distance if max_distance is not None
-        else settings.rag_max_distance
-    )
-
+async def search_chunks(db: AsyncSession, agent_id: int, query: str, top_k: int | None = None) -> list[DocumentChunk]:
+    if not query or not query.strip():
+        query = "empty"
+    top_k = top_k or settings.rag_retrieval_k
+    
     query_emb = await embedding_client.embed_query(query)
-    distance_expr = DocumentChunk.embedding.cosine_distance(query_emb)
-
-    stmt = (
-        select(DocumentChunk, distance_expr.label("distance"))
+    vector_stmt = (
+        select(DocumentChunk)
         .join(Document, Document.id == DocumentChunk.document_id)
         .join(AgentDocument, AgentDocument.document_id == Document.id)
         .where(
@@ -208,11 +235,80 @@ async def search_chunks(
             Document.status == "ready",
             DocumentChunk.embedding.is_not(None),
         )
-        .order_by(distance_expr)
+        .order_by(DocumentChunk.embedding.cosine_distance(query_emb))
         .limit(top_k)
     )
-    rows = (await db.execute(stmt)).all()
-    return [(chunk, float(dist)) for chunk, dist in rows if dist <= max_distance]
+    vector_chunks = (await db.execute(vector_stmt)).scalars().all()
+    
+    keywords = re.findall(r'\b[A-Z]{2,}\b|\b[A-Za-z]+\d+\b|\b\d+[A-Za-z]+\b', query)
+    keywords = list(set(keywords))
+    print(f"--- ИЩЕМ КЛЮЧЕВЫЕ СЛОВА: {keywords} ---", flush=True)
+    
+    keyword_chunks = []
+    if keywords:
+        stmt = (
+            select(DocumentChunk)
+            .join(Document, Document.id == DocumentChunk.document_id)
+            .join(AgentDocument, AgentDocument.document_id == Document.id)
+            .where(
+                AgentDocument.agent_id == agent_id,
+                AgentDocument.is_enabled.is_(True),
+                Document.status == "ready",
+                ~DocumentChunk.content.ilike('%.....%') 
+            )
+        )
+        for kw in keywords:
+            stmt = stmt.where(DocumentChunk.content.ilike(f"%{kw}%"))
+        keyword_chunks = (await db.execute(stmt.limit(top_k))).scalars().all()
+
+    combined = []
+    for chunk in keyword_chunks:
+        combined.append(chunk)
+    for chunk in vector_chunks:
+        if chunk not in combined:
+            combined.append(chunk)
+            
+    print(f"--- НАЙДЕНО ПО КЛЮЧЕВЫМ СЛОВАМ: {len(keyword_chunks)} ---", flush=True)
+    return combined
+
+
+async def rerank_chunks(query: str, chunks: list[DocumentChunk], top_n: int = 3) -> list[tuple[DocumentChunk, float]]:
+    if not chunks:
+        return []
+
+    documents = [chunk.content for chunk in chunks]
+    all_scores = []
+    batch_size = 5
+    
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            for i in range(0, len(documents), batch_size):
+                batch_texts = documents[i:i + batch_size]
+                
+                resp = await client.post(
+                    f"{settings.reranker_base_url}/rerank",
+                    json={"query": query, "texts": batch_texts}
+                )
+                resp.raise_for_status()
+                batch_results = resp.json()
+                
+                for item in batch_results:
+                    all_scores.append({
+                        "index": i + item["index"],
+                        "score": item["score"]
+                    })
+                    
+        sorted_results = sorted(all_scores, key=lambda x: x["score"], reverse=True)
+        
+        final_chunks = []
+        for item in sorted_results[:top_n]:
+            chunk = chunks[item["index"]]
+            final_chunks.append((chunk, item["score"]))
+            
+        return final_chunks
+    except Exception as e:
+        logger.error(f"Ошибка реранкера: {e}")
+        return [(c, 0.0) for c in chunks[:top_n]]
 
 async def index_document_background(doc_id: int, path: Path, ext: str) -> None:
     from app.database import AsyncSessionLocal
@@ -223,15 +319,18 @@ async def index_document_background(doc_id: int, path: Path, ext: str) -> None:
         if doc is None:
             return 
         await index_document(db, doc, path, ext)
-async def index_document(db: AsyncSession, doc: Document, path: Path, ext: str) -> None:
+async def index_document(
+    db: AsyncSession, doc: Document, path: Path, ext: str
+) -> None:
+
     try:
         text = extract_text(path, ext)
+        text = clean_text(text)
         doc.text = text
         doc.status = "processing"
         await db.commit()
 
         chunks = await semantic_chunk_text(text)
-        
         if not chunks:
             doc.status = "ready"
             doc.error_message = None
@@ -258,40 +357,18 @@ async def index_document(db: AsyncSession, doc: Document, path: Path, ext: str) 
 
     except Exception as exc:
         logger.exception("Индексация документа %s не удалась", doc.id)
-        doc.status = "failed"
-        doc.error_message = str(exc)[:1000]
-        await db.commit()
+        
+        await db.rollback()
+        
+        try:
+            doc.status = "failed"
+            doc.error_message = str(exc)[:1000]
+            await db.commit()
+        except Exception as save_exc:
+            logger.error(f"Не удалось сохранить статус ошибки документа: {save_exc}")
+            
     finally:
         await publish_document_event(doc.id, doc.status, doc.uploaded_by)
  
-async def rerank_chunks(
-    query: str, 
-    chunks: list[tuple[DocumentChunk, float]], 
-    top_n: int = 3
-) -> list[tuple[DocumentChunk, float]]:
-    if not chunks:
-        return []
 
-    documents = [chunk.content for chunk, _ in chunks]
-    
-    try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(
-                f"{settings.reranker_base_url}/rerank",
-                json={"query": query, "texts": documents}
-            )
-            resp.raise_for_status()
-            rerank_data = resp.json()
-    except Exception as e:
-        logger.error(f"Реранкер недоступен: {e}. Возвращаем топ по веркторам.")
-        return chunks[:top_n] 
-
-    sorted_results = sorted(rerank_data, key=lambda x: x["score"], reverse=True)
-    
-    final_chunks = []
-    for item in sorted_results[:top_n]:
-        original_chunk = chunks[item["index"]]
-        final_chunks.append(original_chunk)
-        
-    return final_chunks
         

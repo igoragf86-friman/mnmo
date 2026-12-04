@@ -780,13 +780,6 @@ let mdReady = false;
     load(window.MD_ASSETS.purify),
     load(window.MD_ASSETS.highlight)
   ]).then(results => {
-    console.log('Результат загрузки Markdown-библиотек:', results);
-    console.log('Глобальные объекты:', {
-      marked: window.marked,
-      DOMPurify: window.DOMPurify,
-      hljs: window.hljs
-    });
-
     if (!results.every(Boolean) || !window.marked || !window.DOMPurify) {
       console.error('Markdown-библиотеки загрузились не полностью');
       return;
@@ -799,6 +792,7 @@ let mdReady = false;
     }
   });
 })();
+
 function mdHtml(text, opts){
   opts = opts || {};
   if(!mdReady) return esc(text).replace(/\n/g,'<br>');
